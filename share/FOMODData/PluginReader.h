@@ -1,5 +1,7 @@
 ﻿#pragma once
 
+#include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <cstring>
 #include <fstream>
@@ -7,11 +9,23 @@
 #include <unordered_set>
 #include <vector>
 
+// Lower case: plugins do not always write the masters with the same case (Windows file names ignore case).
 static const std::unordered_set<std::string> VANILLA_MASTERS
-    = { "Skyrim.esm", "Update.esm", "Dawnguard.esm", "HearthFires.esm", "Dragonborn.esm" };
+    = { "skyrim.esm", "update.esm", "dawnguard.esm", "hearthfires.esm", "dragonborn.esm" };
 
 class PluginReader {
   public:
+    /**
+     * Checks if a file name is one of the base game masters, without regard to case.
+     */
+    [[nodiscard]] static bool isVanillaMaster(const std::string& name)
+    {
+        std::string lower = name;
+        std::transform(lower.begin(), lower.end(), lower.begin(),
+            [](const unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        return VANILLA_MASTERS.contains(lower);
+    }
+
     /**
      * Reads the master files from a Bethesda plugin file (ESP/ESM/ESL)
      * @param filePath Path to the plugin file
@@ -72,7 +86,7 @@ class PluginReader {
                 }
 
                 // Only add if it's not a vanilla master or if we're not trimming
-                if (!trimVanilla || !VANILLA_MASTERS.contains(masterName)) {
+                if (!trimVanilla || !isVanillaMaster(masterName)) {
                     masters.push_back(masterName);
                 }
 

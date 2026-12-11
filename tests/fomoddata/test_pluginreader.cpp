@@ -49,3 +49,20 @@ TEST(PluginReaderTest, InvalidPlugin)
     // Reading masters from invalid file should return empty vector
     EXPECT_TRUE(PluginReader::readMasters("non_existent_file.esp").empty());
 }
+
+TEST(PluginReaderTest, VanillaMasterIgnoresCase)
+{
+    EXPECT_TRUE(PluginReader::isVanillaMaster("Skyrim.esm"));
+    EXPECT_TRUE(PluginReader::isVanillaMaster("skyrim.esm"));
+    EXPECT_TRUE(PluginReader::isVanillaMaster("HEARTHFIRES.ESM"));
+    EXPECT_FALSE(PluginReader::isVanillaMaster("Lux.esp"));
+    EXPECT_FALSE(PluginReader::isVanillaMaster("Skyrim.esp"));
+}
+
+TEST(PluginReaderTest, ReadMastersTrimVanilla)
+{
+    const std::string testEspPath
+        = (std::filesystem::path(TEST_DATA_DIR) / "Lux - JK's The Hag's Cure patch.esp").string();
+    const std::vector<std::string> expected = { "JK's The Hag's Cure.esp", "Lux - Resources.esp", "Lux.esp" };
+    EXPECT_EQ(PluginReader::readMasters(testEspPath, true), expected);
+}
