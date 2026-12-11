@@ -1,4 +1,8 @@
-#include "FOMODData/FomodDbEntry.h"
+#include "FOMODData/FomodDBEntry.h"
+#include "FOMODData/ArchiveStamp.h"
+#include <QFile>
+#include <QFileInfo>
+#include <QTemporaryDir>
 
 #include <fstream>
 #include <gtest/gtest.h>
@@ -191,4 +195,58 @@ TEST(FomodDbEntryTest, NestedDependenciesRoundTrip)
     ASSERT_EQ(tp.dependencies.nestedDependencies[0].fileDependencies.size(), 2);
     EXPECT_EQ(tp.dependencies.nestedDependencies[0].fileDependencies[0].file, "ELFX.esp");
     EXPECT_EQ(tp.dependencies.nestedDependencies[0].fileDependencies[1].file, "SMIM.esp");
+}
+
+TEST(FomodDbEntryTest, AllPluginsOfAnOptionRoundTrip)
+{
+    const FomodOption option("Two", "first.esp", { "A.esm" }, "Step", "Group", SelectionState::Available, {},
+        { { "first.esp", { "A.esm" } }, { "second.esp", { "B.esm" } } });
+    const FomodDbEntry entry(1, "Mod", { option });
+
+    const auto json = entry.toJson();
+    EXPECT_EQ(json["options"][0]["fileName"], "first.esp");
+    ASSERT_EQ(json["options"][0]["plugins"].size(), 2);
+
+    const FomodDbEntry parsed(json);
+    ASSERT_EQ(parsed.getOptions()[0].plugins.size(), 2);
+    EXPECT_EQ(parsed.getOptions()[0].plugins[1].fileName, "second.esp");
+    EXPECT_EQ(parsed.getOptions()[0].plugins[1].masters, std::vector<std::string> { "B.esm" });
+}
+
+TEST(FomodDbEntryTest, OlderEntriesGetTheirSinglePluginInThePluginList)
+{
+    nlohmann::json json = { { "modId", 1 }, { "displayName", "Mod" },
+        { "options",
+            { { { "name", "One" }, { "fileName", "one.esp" }, { "masters", { "A.esm" } }, { "step", "" },
+                { "group", "" } } } } };
+    const FomodDbEntry parsed(json);
+    ASSERT_EQ(parsed.getOptions()[0].plugins.size(), 1);
+    EXPECT_EQ(parsed.getOptions()[0].plugins[0].fileName, "one.esp");
+    EXPECT_FALSE(parsed.toJson()["options"][0].contains("plugins")); // One plugin needs no extra list.
+}
+
+TEST(FomodDbEntryArchive, ArchiveStampRoundTripsAndIsOptional)
+{
+    FomodDbEntry entry(3, "Mod", {});
+    entry.setArchiveStamp("mod.7z|10|20");
+    EXPECT_EQ(FomodDbEntry(entry.toJson()).getArchiveStamp(), "mod.7z|10|20");
+
+    auto older = FomodDbEntry(3, "Mod", {}).toJson();
+    EXPECT_FALSE(older.contains("archive"));
+    EXPECT_EQ(FomodDbEntry(older).getArchiveStamp(), "");
+}
+
+TEST(FomodDbEntryArchive, StampHoldsLowerCaseNameSizeAndTime)
+{
+    QTemporaryDir dir;
+    const auto path = dir.filePath("Some Mod-123.7z");
+    QFile file(path);
+    ASSERT_TRUE(file.open(QIODevice::WriteOnly));
+    file.write("12345");
+    file.close();
+
+    const auto stamp = archiveStamp(path);
+    const auto time  = QFileInfo(path).lastModified().toMSecsSinceEpoch();
+    EXPECT_EQ(stamp, "some mod-123.7z|5|" + std::to_string(time));
+    EXPECT_EQ(archiveStamp(dir.filePath("missing.7z")), "");
 }

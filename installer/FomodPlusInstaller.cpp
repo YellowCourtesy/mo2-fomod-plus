@@ -1,10 +1,16 @@
 ﻿#include "FomodPlusInstaller.h"
 
+#include <QDir>
 #include <QEventLoop>
 #include <QTreeWidget>
 #include <igamefeatures.h>
 #include <iinstallationmanager.h>
+#include <imodlist.h>
 #include <iplugingame.h>
+#include <ipluginlist.h>
+#include <QSet>
+#include <QSettings>
+#include <QTextDocument>
 #include <xml/FomodInfoFile.h>
 #include <xml/ModuleConfiguration.h>
 #include <xml/XmlParseException.h>
@@ -257,6 +263,8 @@ void FomodPlusInstaller::clearPriorInstallData()
     mFomodJson     = nullptr;
     mFomodPath     = "";
     mUrl           = "";
+    mReplacedModName.clear();
+    mReplacedStamp.clear();
 }
 
 /**
@@ -308,8 +316,36 @@ IPluginInstaller::EInstallResult FomodPlusInstaller::install(
     // matching the wrong mod when the info.xml name differs from the archive filename.
     auto [json, matchMod]
         = getExistingFomodJson(modName, nexusID, static_cast<int>(moduleConfigFile->installSteps.installSteps.size()));
+
+    // MO2 offers the name of any mod with the same Nexus ID first. When this archive is another file of that page
+    // (for example a patches file), offer a name of its own and do not load the other mod's choices.
+    // Not for a reinstall, where the target mod was chosen on purpose.
+    const auto patchFinderHighlight = takePatchFinderHighlight();
+    if (!mReinstallation && !patchFinderHighlight) {
+        auto* existing = matchMod;
+        if (existing == nullptr && mOrganizer->modList() != nullptr) {
+            existing = mOrganizer->modList()->getMod(modName);
+        }
+        QString pageName;
+        const auto incoming = archiveIdentity(mArchivePath, moduleConfigFile->moduleName, &pageName);
+        if (existing != nullptr && isOtherFileOfPage(existing, incoming)) {
+            const auto newName = QString::fromStdString(nameForNewMod(incoming, pageName.toStdString()));
+            logMessage(INFO,
+                "This archive is another file of the Nexus page of \"" + existing->name().toStdString()
+                    + "\". Offered name: " + newName.toStdString());
+            if (!newName.isEmpty()) {
+                modName.update(newName, GUESS_USER);
+            }
+            json     = nlohmann::json();
+            matchMod = nullptr;
+        }
+    }
+
     if (matchMod != nullptr) {
         modName.update(matchMod->name(), GUESS_USER);
+        const auto oldPath = archivePathOf(matchMod);
+        mReplacedModName   = matchMod->name();
+        mReplacedStamp     = oldPath.isEmpty() ? std::string() : archiveStamp(oldPath);
     }
     if (!infoFile->getName().empty()) {
         modName.update(QString::fromStdString(infoFile->getName()), GUESS_FALLBACK);
@@ -317,6 +353,10 @@ IPluginInstaller::EInstallResult FomodPlusInstaller::install(
     }
     auto fomodViewModel = FomodViewModel::create(mOrganizer, std::move(moduleConfigFile), std::move(infoFile));
     const auto window   = std::make_shared<FomodInstallerWindow>(this, modName, tree, mFomodPath, fomodViewModel, json);
+    if (patchFinderHighlight) {
+        window->highlightPatchFinderOptions(*patchFinderHighlight);
+    }
+    window->setOptionFiles(dbEntry, fileDescriber());
 
     // ReSharper disable once CppTooWideScopeInitStatement
     const QDialog::DialogCode result = showInstallerWindow(window);
@@ -329,6 +369,10 @@ IPluginInstaller::EInstallResult FomodPlusInstaller::install(
 
         try {
             dbEntry->applySelections(*mFomodJson);
+            // Lets Patch Finder's Rescan skip this archive while it does not change.
+            dbEntry->setArchiveStamp(archiveStamp(mArchivePath));
+            // Patch Finder can rewrite the file (Rescan) while this copy is in memory. Do not overwrite its result.
+            mFomodDb->reload();
             mFomodDb->addEntry(dbEntry);
             mFomodDb->saveToFile();
         } catch ([[maybe_unused]] Exception& e) {
@@ -436,6 +480,24 @@ void FomodPlusInstaller::onInstallationStart(
     QString const& archive, const bool reinstallation, IModInterface* currentMod)
 {
     IPluginInstallerSimple::onInstallationStart(archive, reinstallation, currentMod);
+    mArchivePath    = archive;
+    mReinstallation = reinstallation;
+}
+
+std::optional<PatchFinderHighlight> FomodPlusInstaller::takePatchFinderHighlight() const
+{
+    const auto stored = mOrganizer->persistent(name(), QString::fromLatin1(PatchFinderHighlight::KEY), QString()).toString();
+    if (stored.isEmpty()) {
+        return std::nullopt;
+    }
+    mOrganizer->setPersistent(name(), QString::fromLatin1(PatchFinderHighlight::KEY), QString(), true);
+    auto highlight = PatchFinderHighlight::fromJson(stored.toStdString());
+    if (!highlight || !highlight->isForArchive(mArchivePath.toStdString())) {
+        logMessage(INFO, "Ignoring Patch Finder options for another archive.");
+        return std::nullopt;
+    }
+    logMessage(INFO, std::format("Marking {} options listed by Patch Finder.", highlight->options.size()));
+    return highlight;
 }
 
 void FomodPlusInstaller::onInstallationEnd(const EInstallResult result, IModInterface* newMod)
@@ -451,9 +513,127 @@ void FomodPlusInstaller::onInstallationEnd(const EInstallResult result, IModInte
             newMod->setUrl(mUrl);
         }
 
+        removeReplacedRecord(newMod);
         mOrganizer->refresh();
     }
     clearPriorInstallData();
+}
+
+DescribeFile FomodPlusInstaller::fileDescriber() const
+{
+    auto* plugins    = mOrganizer->pluginList();
+    auto* mods       = mOrganizer->modList();
+    const auto* game = mOrganizer->managedGame();
+    QSet<QString> creationClub;
+    QSet<QString> baseGame;
+    if (game != nullptr) {
+        for (const auto& plugin : game->CCPlugins()) {
+            creationClub.insert(plugin.toLower());
+        }
+        for (const auto& plugin : game->primaryPlugins()) {
+            baseGame.insert(plugin.toLower());
+        }
+    }
+    auto* organizer = mOrganizer;
+    return [organizer, plugins, mods, creationClub, baseGame](const std::string& path) -> FileFacts {
+        const auto fullPath = QString::fromStdString(path).replace('\\', '/');
+        const auto fileName = fullPath.section('/', -1);
+        FileFacts facts;
+        QString origin;
+        if (isPluginFile(fileName) && plugins != nullptr) {
+            const auto state = plugins->state(fileName);
+            facts.state      = (state & IPluginList::STATE_ACTIVE) != 0 ? FileState::Active
+                     : (state & IPluginList::STATE_INACTIVE) != 0       ? FileState::Inactive
+                                                                        : FileState::NotInstalled;
+            origin = plugins->origin(fileName);
+        } else {
+            const auto origins = organizer->getFileOrigins(fullPath);
+            facts.state        = origins.isEmpty() ? FileState::NotInstalled : FileState::Installed;
+            origin             = origins.value(0);
+        }
+
+        const auto lowerName = fileName.toLower();
+        if (creationClub.contains(lowerName) || isCreationClubName(fileName.toStdString())) {
+            facts.source = tr("Creation Club").toStdString();
+        } else if (baseGame.contains(lowerName)) {
+            facts.source = tr("Base game").toStdString();
+        } else if (!origin.isEmpty()) {
+            if (mods != nullptr && mods->getMod(origin) != nullptr) {
+                facts.source = origin.toStdString();
+            } else if (origin.compare("overwrite", Qt::CaseInsensitive) == 0) {
+                facts.source = tr("Overwrite folder").toStdString();
+            } else {
+                facts.source = tr("Game folder").toStdString();
+            }
+        }
+        return facts;
+    };
+}
+
+FileIdentity FomodPlusInstaller::archiveIdentity(
+    const QString& archivePath, const std::string& fomodName, QString* pageName)
+{
+    FileIdentity identity;
+    identity.fomodName = fomodName;
+    const auto metaPath = archivePath + ".meta";
+    if (archivePath.isEmpty() || !QFile::exists(metaPath)) {
+        return identity;
+    }
+    const QSettings meta(metaPath, QSettings::IniFormat);
+    identity.fileId = meta.value("fileID", 0).toInt();
+    QTextDocument nexusName; // MO2 stores the Nexus file name as HTML text.
+    nexusName.setHtml(meta.value("name").toString());
+    identity.nexusFileName = nexusName.toPlainText().trimmed().toStdString();
+    if (pageName != nullptr) {
+        *pageName = meta.value("modName").toString();
+    }
+    return identity;
+}
+
+QString FomodPlusInstaller::archivePathOf(const IModInterface* mod) const
+{
+    const auto file = mod->installationFile();
+    return file.isEmpty() || QDir(file).isAbsolute() ? file : mOrganizer->downloadsPath() + "/" + file;
+}
+
+bool FomodPlusInstaller::isOtherFileOfPage(const IModInterface* existing, const FileIdentity& incoming)
+{
+    // MO2 lists the Nexus files installed into the mod: the same file means an update or a reinstall.
+    if (incoming.fileId > 0) {
+        for (const auto& ids : existing->installedFiles()) {
+            if (ids.second == incoming.fileId) {
+                return false;
+            }
+        }
+    }
+    const auto existingPath = archivePathOf(existing);
+    std::string existingFomod;
+    try {
+        mFomodDb->reload();
+        if (const auto entry = mFomodDb->findByArchiveStamp(archiveStamp(existingPath))) {
+            existingFomod = entry->getDisplayName();
+        }
+    } catch (const std::exception& e) {
+        logMessage(WARN, std::string("Could not read the FOMOD database: ") + e.what());
+    }
+    return compareFiles(archiveIdentity(existingPath, existingFomod), incoming) == SameFile::No;
+}
+
+void FomodPlusInstaller::removeReplacedRecord(const IModInterface* newMod) const
+{
+    if (mReplacedStamp.empty() || newMod->name() != mReplacedModName
+        || mReplacedStamp == archiveStamp(mArchivePath)) {
+        return;
+    }
+    try {
+        mFomodDb->reload();
+        if (mFomodDb->removeByArchiveStamp(mReplacedStamp)) {
+            mFomodDb->saveToFile();
+            logMessage(INFO, "Removed the FOMOD record of the replaced archive of " + newMod->name().toStdString());
+        }
+    } catch (const std::exception& e) {
+        logMessage(ERR, std::string("Failed to remove the FOMOD record of the replaced archive: ") + e.what());
+    }
 }
 
 // Borrowed from https://github.com/ModOrganizer2/modorganizer-installer_fomod/blob/master/src/installerfomod.cpp

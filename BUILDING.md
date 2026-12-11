@@ -26,7 +26,7 @@ MO2 source. It reads three environment variables:
 
 beta12's uibase needs **C++23** (`std::generator`), so `MO2_CMAKE_COMMON` must
 point at a `cmake_common` that sets `CXX_STANDARD 23` (the in-tree one from a
-beta12 source tree, or the `v2.6.0-dev.1` tag of `ModOrganizer2/cmake_common`).
+beta12 source tree, or commit `06addb8` of `ModOrganizer2/cmake_common`; the `v2.6.0-dev.1` tag sets C++20).
 
 To produce `MO2_DEPS_INSTALL`, build uibase and archive from source (run each
 inside a VS dev shell, with vcpkg providing spdlog/7zip):
@@ -192,15 +192,28 @@ Neovim startup command should build or deploy plugins automatically.
 
 ## CI
 
-`.github/workflows/build.yml` builds artifacts for three MO2 lines by compiling
-uibase/archive from pinned refs. The "beta11"/"beta12" labels are approximated
-with the closest official `modorganizer-uibase` tags (none are published under
-those names):
+`.github/workflows/build.yml` builds one artifact, for MO2 2.5.3-beta.12, by compiling
+uibase/archive from the refs that this MO2 version uses:
 
-| Artifact | uibase ref       | cmake_common ref | Qt     |
-|----------|------------------|------------------|--------|
-| beta11   | `v2.5.3-beta.2`  | `v2.5.3-beta.2`  | 6.11.0 |
-| beta12   | `v2.6.0-dev.5`   | `v2.6.0-dev.1`   | 6.11.1 |
+| Artifact | uibase ref                     | archive ref                    | cmake_common ref | Qt     |
+|----------|--------------------------------|--------------------------------|------------------|--------|
+| beta12   | `edc09d3` (master, 2026-10-06) | `422262b` (master, 2026-12-02) | `06addb8`        | 6.11.1 |
+
+Caches that make repeat builds faster:
+
+- `vcpkg-binary-cache`: the vcpkg packages (7zip, spdlog, ...) that earlier runs built. vcpkg's own
+  GitHub cache (`x-gha`) was removed, so the workflow uses the `files` provider with `actions/cache`.
+- `mo2-install`: the built uibase and archive. The key holds all refs and the Qt version, so a change to one
+  of them builds them again. Change `mo2-deps-v1` in the key to force a rebuild.
+
+CI configures with `-DFOMOD_PLUS_BUILD_TESTS=OFF`, so it does not download GoogleTest. The option is `ON`
+by default for local builds.
+
+The plugins must be built against the same uibase as the MO2 that loads them.
+uibase does not keep a stable ABI: in the MO2 2.5.3-beta.12 uibase, `IOrganizer`
+has new virtual functions in the middle of its vtable (for example
+`instanceName()`). A plugin built against an older uibase calls the wrong MO2
+functions. With MO2 2.5.3-beta.12 this is the probable cause of "invalid map<K, T> key" at plugin load.
 
 ### Why no 2.5.2 artifact
 
@@ -211,5 +224,4 @@ fmt, googletest each built the umbrella way). That environment is produced by
 MO2's classic [`mob`](https://github.com/ModOrganizer2/mob) tool, not by a few CI
 steps — and the modern `build-with-mob-action` doesn't fit it either (`2_5_x`
 ships no `CMakePresets`, and `mob.ini` pins Qt 6.11). Producing a 2.5.2 artifact
-would require a separate, heavyweight mob-based workflow. Given 2.5.2 → 2.5.3 is a
-minor bump, the `beta11` build (uibase `2.5.3-beta.2`) is the closest available.
+would require a separate, heavyweight mob-based workflow.

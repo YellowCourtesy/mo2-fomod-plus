@@ -1,5 +1,7 @@
 ﻿#pragma once
 
+#include <algorithm>
+#include <cctype>
 #include <fstream>
 #include <stringutil.h>
 #include <unordered_map>
@@ -16,7 +18,7 @@
 #include "PluginReader.h"
 
 using FOMODDBEntries = std::vector<std::shared_ptr<FomodDbEntry>>;
-using MastersCache   = std::unordered_map<std::string, std::vector<std::string>>; // filename -> masters
+using MastersCache   = std::unordered_map<std::string, std::vector<std::string>>; // FomodDB::pluginKey(file) -> masters
 
 constexpr const char* FOMOD_DB_FILE = "fomod.db";
 
@@ -44,13 +46,21 @@ class FomodDB {
                     // Create a DB entry for every FOMOD option (not just those with plugins)
                     // This allows searching/browsing all options, with master-matching for patches
 
-                    std::string pluginFileName;
-                    std::vector<std::string> masters;
+                    std::vector<OptionPlugin> optionPlugins;
 
-                    // Look for plugin files (.esp/.esm/.esl) to extract masters for patch matching
+                    // Read every plugin file (.esp/.esm/.esl) of the option to get its masters for patch matching
                     for (const auto& file : plugin.files.files) {
                         if (file.isFolder || !isPluginFile(file.source)) {
                             continue;
+                        }
+
+                        const auto key = pluginKey(file.source);
+                        if (cache) {
+                            // Known masters: the plugin may not have been unpacked at all.
+                            if (const auto cacheIt = cache->find(key); cacheIt != cache->end()) {
+                                optionPlugins.push_back({ file.source, cacheIt->second });
+                                continue;
+                            }
                         }
 
                         // Normalize the source path for comparison (handle both / and \)
@@ -60,32 +70,24 @@ class FomodDB {
                         auto it = std::ranges::find_if(pluginPaths, [&normalizedSource](const QString& path) {
                             QString normalizedPath = path;
                             normalizedPath.replace('\\', '/');
-                            return normalizedPath.endsWith(normalizedSource);
+                            return normalizedPath.endsWith(normalizedSource, Qt::CaseInsensitive);
                         });
                         if (it == pluginPaths.end()) {
                             continue;
                         }
 
-                        // Found a plugin file - read its masters (using cache if available)
-                        pluginFileName = file.source;
-                        const auto justFileName
-                            = QFileInfo(QString::fromStdString(file.source)).fileName().toStdString();
-
+                        auto masters = PluginReader::readMasters(it->toStdString(), true);
                         if (cache) {
-                            auto cacheIt = cache->find(justFileName);
-                            if (cacheIt != cache->end()) {
-                                // Cache hit - use cached masters
-                                masters = cacheIt->second;
-                            } else {
-                                // Cache miss - read and cache
-                                masters                = PluginReader::readMasters(it->toStdString(), true);
-                                (*cache)[justFileName] = masters;
-                            }
-                        } else {
-                            masters = PluginReader::readMasters(it->toStdString(), true);
+                            (*cache)[key] = masters;
                         }
-                        break; // Use first plugin file found
+                        optionPlugins.push_back({ file.source, std::move(masters) });
                     }
+
+                    // The first plugin stays in fileName/masters for older readers of the database.
+                    const std::string pluginFileName
+                        = optionPlugins.empty() ? std::string {} : optionPlugins.front().fileName;
+                    const std::vector<std::string> masters
+                        = optionPlugins.empty() ? std::vector<std::string> {} : optionPlugins.front().masters;
 
                     // Extract TypeDescriptor patterns for condition-based suggestion
                     auto typePatterns = extractTypePatterns(plugin);
@@ -94,27 +96,91 @@ class FomodDB {
                     options.emplace_back(plugin.name,
                         pluginFileName, // May be empty if no plugin files
                         masters, // May be empty if no plugin files
-                        installStep.name, group.name, SelectionState::Unknown, std::move(typePatterns));
+                        installStep.name, group.name, SelectionState::Unknown, std::move(typePatterns),
+                        std::move(optionPlugins));
                 }
             }
         }
         return std::make_shared<FomodDbEntry>(modId, fomod->moduleName, options);
     }
 
+    // With upsert, the entry replaces every recorded copy of the same FOMOD (see isSameFomod), at the place of the
+    // first copy.
+    // The cache key of a plugin file: its file name in lower case, without the folder.
+    [[nodiscard]] static std::string pluginKey(const std::string& path)
+    {
+        auto name = path.substr(path.find_last_of("/\\") + 1);
+        std::ranges::transform(name, name.begin(), [](const unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        return name;
+    }
+
+    // The masters of every recorded plugin, so that a rescan does not need to unpack them again.
+    [[nodiscard]] MastersCache knownMasters() const
+    {
+        MastersCache known;
+        for (const auto& entry : entries) {
+            for (const auto& option : entry->getOptions()) {
+                for (const auto& plugin : option.plugins) {
+                    if (!plugin.fileName.empty()) {
+                        known.try_emplace(pluginKey(plugin.fileName), plugin.masters);
+                    }
+                }
+            }
+        }
+        return known;
+    }
+
+    [[nodiscard]] std::shared_ptr<FomodDbEntry> findByArchiveStamp(const std::string& stamp) const
+    {
+        if (stamp.empty()) {
+            return nullptr;
+        }
+        const auto it = std::ranges::find_if(
+            entries, [&stamp](const std::shared_ptr<FomodDbEntry>& e) { return e->getArchiveStamp() == stamp; });
+        return it == entries.end() ? nullptr : *it;
+    }
+
     void addEntry(const std::shared_ptr<FomodDbEntry>& entry, const bool upsert = true)
     {
-        // TODO: Test this upsert.
-        if (upsert) {
-            const auto it = std::ranges::find_if(entries,
-                [&entry](const std::shared_ptr<FomodDbEntry>& e) { return e->getModId() == entry->getModId(); });
-            if (it != entries.end()) {
-                *it = entry;
-            } else {
-                entries.emplace_back(entry);
-            }
-        } else {
+        if (!upsert) {
             entries.emplace_back(entry);
+            return;
         }
+        const auto first = std::ranges::find_if(
+            entries, [&entry](const std::shared_ptr<FomodDbEntry>& e) { return isSameFomod(*e, *entry); });
+        if (first == entries.end()) {
+            entries.emplace_back(entry);
+            return;
+        }
+        *first = entry;
+        const auto keep = first - entries.begin();
+        for (auto i = entries.size(); i-- > static_cast<std::size_t>(keep) + 1;) {
+            if (isSameFomod(*entries[i], *entry)) {
+                entries.erase(entries.begin() + static_cast<std::ptrdiff_t>(i));
+            }
+        }
+    }
+
+    // Two entries are the same FOMOD when the FOMOD names are equal and, if both have a Nexus ID, the IDs are equal.
+    // One Nexus page can have more than one FOMOD (for example a main file and a patches file).
+    // A record of a FOMOD whose name changed is removed with removeByArchiveStamp.
+    [[nodiscard]] static bool isSameFomod(const FomodDbEntry& a, const FomodDbEntry& b)
+    {
+        if (a.getModId() > 0 && b.getModId() > 0 && a.getModId() != b.getModId()) {
+            return false;
+        }
+        return a.getDisplayName() == b.getDisplayName();
+    }
+
+    // Removes the entries recorded from an archive. Returns true if an entry was removed.
+    bool removeByArchiveStamp(const std::string& stamp)
+    {
+        if (stamp.empty()) {
+            return false;
+        }
+        return std::erase_if(entries, [&stamp](const std::shared_ptr<FomodDbEntry>& e) {
+            return e->getArchiveStamp() == stamp;
+        }) > 0;
     }
 
     [[nodiscard]] const FOMODDBEntries& getEntries() { return entries; }

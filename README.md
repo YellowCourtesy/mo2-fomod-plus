@@ -12,8 +12,45 @@ Supports all features of the original FOMOD installer, and adds a few new ones.
 - A Scanner plugin to retroactively mark mods as FOMOD-installed where possible. [Pic](doc/scanner-menu.png)
 - A nice wizard hat in the content column to indicate the mod was installed via FOMOD. [Pic](doc/content.png)
 - Window sizes and splitter positions persist between mod installs.
+- When you install another Nexus file of a page that you already have (for example its patches file), the installer
+  offers a mod name of its own (the Nexus file name, for example "Midwood Isle - Patches") instead of the existing
+  mod, and does not load the existing mod's choices. Updates and reinstalls of the same file keep the existing mod.
 - FOMOD installer window won't block the main MO2 window. No more quitting the installer to check if you installed A, B, or C.
 - Optimized image viewer
+- The description of each option lists its files: the masters of its plugins, and the files that its FOMOD
+  conditions check. Each file shows its source (Creation Club, base game, game folder or the mod) and if it is
+  active, inactive or not installed (red). A file that the options you selected in the same FOMOD install shows as
+  "installing with this FOMOD" (yellow). Use it to see which Creation Club content an option is for.
+- Patch Finder (beta, Tools menu): finds options in FOMODs you installed earlier that now fit your mod setup.
+  - After each mod install, a message lists the earlier FOMOD options that the new mod makes useful.
+  - Open suggestions show in the MO2 notification area.
+  - Sections: "Suggested" (the FOMOD conditions now recommend the option), "All Masters Present" (all masters of a
+    plugin of the option are installed) and "Name Matched" (only the option name matches an installed mod).
+    Options that you turned off during install are in the section of their match, and their reason says so.
+  - "Possible Wrong Install" lists mods that have the files of two different Nexus files of one page (for example
+    the main file and its patches file), or that replaced another file of their page. It uses the Nexus file IDs
+    that MO2 stores for each mod and each download. "Update" files and newer versions of the same file are not
+    listed. Click "Ignore" to hide an entry; it comes back when the files of the mod change.
+  - "Missing Masters" lists options you installed whose plugin needs a master that is not installed now, for
+    example after you removed a mod that an installed patch needs.
+  - "Find Options for Mod..." lists every tracked FOMOD option that names a plugin of an installed mod.
+  - "Reinstall Mod" replaces the existing mod, restores your earlier choices, and marks the listed options in
+    yellow. The Patch Finder window stays open during the install.
+  - Check options in the list, then click a button under the top bar to dismiss them with a preset note
+    ("Optional", "Missing Master", "Broken", "Alternate Option", "Mismatch"), or "Dismiss..." to type a note.
+  - Right-click an option to dismiss it, with an optional note that says why. A dismissed option comes back by itself when what it matches changes
+    (for example an update of the mod that it patches), or when it matches a new mod. If you later choose a dismissed
+    option in the FOMOD, its dismissal ends. "Dismissed (N)..." lists
+    the dismissed options with their notes. Click a column header to sort by it. There you can restore them and
+    edit the notes (double-click an option, or use "Edit Note..."). You can also right-click a dismissed option in "Browse all tracked options"
+    to restore it or edit its note.
+  - FOMODs with the same Nexus ID but different names (for example a main file and a patches file) are recorded
+    apart. When an update replaces a mod and its FOMOD has a new name, the record of the old archive is removed
+    (only if the old archive is still in the downloads folder).
+  - Run "Rescan" once after an update, so that older FOMOD records get all plugins of each option.
+    "New and Changed" unpacks only archives that are not recorded yet or that changed. "All" unpacks every
+    archive again. Plugins whose masters are already recorded are not unpacked. The setting `rescan_threads`
+    sets how many archives Rescan unpacks at the same time (default 3; set 1 if Rescan is unstable).
 
 ### How to Install
 1. Unzip the latest release into your MO2 plugins directory.

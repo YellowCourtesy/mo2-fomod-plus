@@ -740,7 +740,8 @@ void FomodInstallerWindow::updateDisplayForActivePlugin() const
         mViewModel->setActivePlugin(plugin);
     }
 
-    const QString description = formatPluginDescription(QString::fromStdString(plugin->getDescription()));
+    QString description = formatPluginDescription(QString::fromStdString(plugin->getDescription()));
+    description += optionFilesText(plugin);
     mDescriptionBox->setText(description);
 
     const auto image = mViewModel->getDisplayImage();
@@ -829,6 +830,72 @@ void FomodInstallerWindow::stylePreviouslyDeselectedOptions()
         button->setStyleSheet(stylesheet);
         button->setToolTip(tooltip);
     });
+}
+
+void FomodInstallerWindow::setOptionFiles(const std::shared_ptr<FomodDbEntry>& entry, DescribeFile describeFile)
+{
+    mOptionFiles.clear();
+    mDescribeFile = std::move(describeFile);
+    if (entry) {
+        for (const auto& option : entry->getOptions()) {
+            mOptionFiles.try_emplace(option.step + "\n" + option.group + "\n" + option.name, option);
+        }
+    }
+    updateDisplayForActivePlugin();
+}
+
+QString FomodInstallerWindow::optionFilesText(const std::shared_ptr<PluginViewModel>& plugin) const
+{
+    if (!mDescribeFile || mOptionFiles.empty()) {
+        return {};
+    }
+    const auto steps = mViewModel->getSteps();
+    const auto stepIndex  = plugin->getStepIndex();
+    const auto groupIndex = plugin->getGroupIndex();
+    if (stepIndex < 0 || stepIndex >= static_cast<int>(steps.size())) {
+        return {};
+    }
+    const auto& groups = steps[stepIndex]->getGroups();
+    if (groupIndex < 0 || groupIndex >= static_cast<int>(groups.size())) {
+        return {};
+    }
+    const auto it = mOptionFiles.find(
+        steps[stepIndex]->getName() + "\n" + groups[groupIndex]->getName() + "\n" + plugin->getName());
+    if (it == mOptionFiles.end()) {
+        return {};
+    }
+    try {
+        // The files that the current selections install, so that a file from an earlier option of this FOMOD does
+        // not show as "not installed".
+        const auto installer = mViewModel->getFileInstaller();
+        const auto planned   = installer ? installer->plannedFiles() : PlannedFiles {};
+        return QString::fromStdString(optionFilesHtml(it->second, mDescribeFile, planned));
+    } catch (const std::exception& e) {
+        logMessage(ERR, std::string("Could not list the files of the option: ") + e.what());
+        return {};
+    }
+}
+
+void FomodInstallerWindow::highlightPatchFinderOptions(const PatchFinderHighlight& highlight)
+{
+    // Yellow, so that it differs from the "previously selected" color. It is added to the earlier style.
+    const auto style = UiColors::generateStyle(UiColors::Colors::YellowBright, UiColors::ColorApplication::BACKGROUND, 0.5f);
+    for (const auto& step : mViewModel->getSteps()) {
+        for (const auto& group : step->getGroups()) {
+            for (const auto& plugin : group->getPlugins()) {
+                const auto* option = highlight.find(step->getName(), group->getName(), plugin->getName());
+                if (option == nullptr) {
+                    continue;
+                }
+                const auto objectName = createObjectName(plugin, group);
+                for (auto* button : findChildren<QAbstractButton*>(objectName)) {
+                    button->setStyleSheet(button->styleSheet() + " " + style);
+                    button->setToolTip(tr("Patch Finder lists this option: %1")
+                            .arg(QString::fromStdString(option->reason)));
+                }
+            }
+        }
+    }
 }
 
 void FomodInstallerWindow::selectPreviouslySelectedOptions() const

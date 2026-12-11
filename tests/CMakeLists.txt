@@ -18,9 +18,13 @@ find_package(Qt6 COMPONENTS Core Gui REQUIRED)
 add_executable(runTests
     test_fomod_info_file.cpp
     test_stringutil.cpp
+    test_patchfinderhighlight.cpp
+    test_parallelrunner.cpp
     fomoddata/test_conditionevaluator.cpp
     fomoddata/test_fomoddb.cpp
     fomoddata/test_fomoddbentry.cpp
+    fomoddata/test_optionfiles.cpp
+    fomoddata/test_installtarget.cpp
     fomoddata/test_pluginreader.cpp
     moduleconf/test_moduleconf_bos.cpp
     moduleconf/test_moduleconf_citytrees.cpp
@@ -30,6 +34,7 @@ add_executable(runTests
     moduleconf/test_moduleconf_precision.cpp
     moduleconf/test_moduleconf_xavbio.cpp
     patchfinder/test_patchfinder.cpp
+    patchfinder/test_installcheck.cpp
     ../patchfinder/lib/PatchFinder.cpp
     ../share/xml/FomodInfoFile.cpp
     ../share/xml/ModuleConfiguration.cpp
