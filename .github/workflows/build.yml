@@ -22,13 +22,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Only MO2 2.5.3-beta.12 is built. Plugins must use the uibase of the MO2 that loads them.
+          # Plugins must use the uibase of the MO2 that loads them, so each MO2 version gets its own artifact.
           #
-          # NOTE: 2.5.2 is intentionally omitted. That era uses the classic "mob"
-          # umbrella build (mo2.cmake requires BOOST_ROOT + FMT_ROOT + PYTHON_ROOT
-          # and a modorganizer_super layout), which can't be reproduced with a few
-          # CI steps. See BUILDING.md.
+          # sdk "source": uibase and archive are built from source.
+          # sdk "release": the headers come from the refs below, and the import libraries are made from the DLLs of
+          # the MO2 release (mo2_release). This avoids the "mob" umbrella build of that MO2 version. See BUILDING.md.
           - name: "beta12"
+            sdk: "source"
             # MO2 2.5.3-beta.12 (revision d127ee08) ships uibase master at this commit.
             # v2.6.0-dev.5 has a different IOrganizer vtable, so plugins built with it call wrong functions.
             uibase_ref: "edc09d390348244c2e00d189058140bae5d92934"
@@ -39,6 +39,19 @@ jobs:
             qt: "6.11.1"
             qt_arch: "win64_msvc2022_64"
             qt_dir: "msvc2022_64"
+          - name: "mo2-2.5.2"
+            sdk: "release"
+            mo2_release: "v2.5.2"
+            uibase_ref: "v2.5.2"
+            # archive has no release tags; this is the last commit before MO2 2.5.2 (2024-07-20). Its archive.h is the
+            # one that the 2.5.2 archive.dll was built with.
+            archive_ref: "a13e224c17fb0f2210305cb3dcc442f25f2fd58c"
+            # Only for the CMake helper functions (mo2_configure_plugin); no MO2 library is built with it.
+            cmake_common_ref: "06addb8f8e8bda47f0d165bb263b24b6e1387f1f"
+            # The Qt version of MO2 2.5.2 (mob v2.5.2, mob.ini). A plugin must not use a newer Qt than MO2.
+            qt: "6.7.1"
+            qt_arch: "win64_msvc2019_64"
+            qt_dir: "msvc2019_64"
 
     steps:
       - name: Export GitHub Actions cache environment
@@ -105,6 +118,7 @@ jobs:
       # vcpkg packages (7zip, spdlog, ...) built in earlier runs. vcpkg reuses a package only when its inputs
       # are the same, so the newest cache is always safe to restore. Each run saves a new one.
       - name: Cache vcpkg packages
+        if: matrix.sdk == 'source'
         uses: actions/cache@v4
         with:
           path: ${{ github.workspace }}/vcpkg-binary-cache
@@ -113,6 +127,7 @@ jobs:
 
       # uibase and archive change only when their refs change.
       - name: Cache uibase + archive
+        if: matrix.sdk == 'source'
         id: deps-cache
         uses: actions/cache@v4
         with:
@@ -120,7 +135,7 @@ jobs:
           key: mo2-deps-v1-${{ matrix.uibase_ref }}-${{ matrix.archive_ref }}-${{ matrix.cmake_common_ref }}-qt${{ matrix.qt }}
 
       - name: Build uibase + archive from source
-        if: steps.deps-cache.outputs.cache-hit != 'true'
+        if: matrix.sdk == 'source' && steps.deps-cache.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
           $deps = "${{ github.workspace }}/deps"
@@ -153,15 +168,81 @@ jobs:
           cmake --build build/archive --target install
           if ($LASTEXITCODE -ne 0) { exit 1 }
 
+      # The SDK of a released MO2: headers from the refs, import libraries from the DLLs that the release ships, and
+      # the CMake config files in cmake/mo2-release.
+      - name: Prepare MO2 release SDK (${{ matrix.mo2_release }})
+        if: matrix.sdk == 'release'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $deps = "${{ github.workspace }}/deps"
+          $install = "${{ github.workspace }}/mo2-install"
+          $work = "${{ github.workspace }}/mo2-release"
+          foreach ($dir in "$work/mo2", "$install/bin", "$install/lib/cmake", "$install/include/uibase", "$install/include/archive") {
+            New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          }
+
+          $assets = gh release view "${{ matrix.mo2_release }}" --repo ModOrganizer2/modorganizer --json assets --jq '.assets[].name'
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Write-Host "Release assets:"
+          $assets | ForEach-Object { Write-Host "  $_" }
+          # The portable archive if there is one, else the installer.
+          $archive = $assets | Where-Object { $_ -match '^Mod\.Organizer-[0-9.]+\.7z$' } | Select-Object -First 1
+          $installer = $assets | Where-Object { $_ -match '^Mod\.Organizer-[0-9.]+\.exe$' } | Select-Object -First 1
+          if ($archive) {
+            gh release download "${{ matrix.mo2_release }}" --repo ModOrganizer2/modorganizer --pattern $archive --dir $work
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+            7z x "$work/$archive" "-o$work/mo2" -y | Out-Null
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+          } elseif ($installer) {
+            gh release download "${{ matrix.mo2_release }}" --repo ModOrganizer2/modorganizer --pattern $installer --dir $work
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+            choco install innoextract -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+            innoextract --silent --output-dir "$work/mo2" "$work/$installer"
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+          } else {
+            throw "The release has no Mod.Organizer-<version>.7z or .exe."
+          }
+
+          # An import library for each DLL, made from its export table.
+          foreach ($name in "uibase", "archive") {
+            $dll = Get-ChildItem -Path "$work/mo2" -Recurse -Filter "$name.dll" | Select-Object -First 1
+            if (-not $dll) { throw "$name.dll is not in the release." }
+            Write-Host "Using $($dll.FullName)"
+            Copy-Item $dll.FullName "$install/bin/"
+            $exports = foreach ($line in (dumpbin /nologo /exports $dll.FullName)) {
+              # "ordinal hint RVA name"; forwarded exports have no RVA and are not used.
+              if ($line -match '^\s+\d+\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]{8}\s+(\S+)') { $Matches[1] }
+            }
+            if (@($exports).Count -eq 0) { throw "No exports found in $name.dll." }
+            Write-Host "$name.dll: $(@($exports).Count) exports"
+            Set-Content -Path "$work/$name.def" -Value (@("LIBRARY $name.dll", "EXPORTS") + ($exports | ForEach-Object { "    $_" }))
+            lib /nologo /machine:x64 "/def:$work/$name.def" "/out:$install/lib/$name.lib"
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+          }
+
+          Copy-Item "$deps/uibase/src/*.h" "$install/include/uibase/"
+          foreach ($dir in "game_features", "formatters") {
+            if (Test-Path "$deps/uibase/src/$dir") { Copy-Item "$deps/uibase/src/$dir" "$install/include/uibase/" -Recurse }
+          }
+          Copy-Item "$deps/archive/src/archive.h" "$install/include/archive/"
+          Copy-Item "cmake/mo2-release/*" "$install/lib/cmake/" -Recurse
+
       - name: Configure & build plugins
         shell: pwsh
         run: |
           $install = "${{ github.workspace }}/mo2-install"
           $deps = "${{ github.workspace }}/deps"
+          # vcpkg is only needed for the source-built archive (7zip); a release SDK uses the shipped archive.dll.
+          $toolchain = @()
+          if ("${{ matrix.sdk }}" -eq "source") {
+            $toolchain = @("-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake", "-DVCPKG_TARGET_TRIPLET=x64-windows")
+          }
           cmake -S . -B build-plugins -G Ninja `
             -DCMAKE_BUILD_TYPE=RelWithDebInfo `
-            "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake" `
-            -DVCPKG_TARGET_TRIPLET=x64-windows `
+            @toolchain `
             "-DCMAKE_PREFIX_PATH=$install;$env:QT_ROOT" `
             "-DQt6_DIR=$env:QT_ROOT/lib/cmake/Qt6" `
             "-Dmo2-cmake_DIR=$deps/cmake_common" `
