@@ -192,12 +192,20 @@ Neovim startup command should build or deploy plugins automatically.
 
 ## CI
 
-`.github/workflows/build.yml` builds one artifact, for MO2 2.5.3-beta.12, by compiling
-uibase/archive from the refs that this MO2 version uses:
+`.github/workflows/build.yml` builds one artifact for each MO2 version. The plugins must use the uibase of the MO2
+that loads them (see below).
 
-| Artifact | uibase ref                     | archive ref                    | cmake_common ref | Qt     |
-|----------|--------------------------------|--------------------------------|------------------|--------|
-| beta12   | `edc09d3` (master, 2026-10-06) | `422262b` (master, 2026-12-02) | `06addb8`        | 6.11.1 |
+| Artifact  | MO2               | uibase                         | archive                        | cmake_common ref | Qt     |
+|-----------|-------------------|--------------------------------|--------------------------------|------------------|--------|
+| beta12    | 2.5.3-beta.12     | `edc09d3` (master, 2026-10-06) | `422262b` (master, 2026-12-02) | `06addb8`        | 6.11.1 |
+| mo2-2.5.2 | 2.5.2 (public)    | tag `v2.5.2`                   | `a13e224` (2024-06-09)         | `06addb8`        | 6.7.1  |
+
+- **beta12** builds uibase and archive from source.
+- **mo2-2.5.2** builds nothing of MO2. It uses the headers of the refs above, and makes import libraries
+  (`uibase.lib`, `archive.lib`) from the `uibase.dll` and `archive.dll` of the MO2 2.5.2 release with
+  `dumpbin /exports` and `lib /def`. `cmake/mo2-release/` has the CMake config files for the imported targets
+  `mo2::uibase` and `mo2::archive`. cmake_common is used only for its helper functions. Qt 6.7.1 is the Qt of
+  MO2 2.5.2 (`mob.ini` at mob tag `v2.5.2`). A plugin must not use a newer Qt than the MO2 that loads it.
 
 Caches that make repeat builds faster:
 
@@ -215,13 +223,9 @@ has new virtual functions in the middle of its vtable (for example
 `instanceName()`). A plugin built against an older uibase calls the wrong MO2
 functions. With MO2 2.5.3-beta.12 this is the probable cause of "invalid map<K, T> key" at plugin load.
 
-### Why no 2.5.2 artifact
+### Why the 2.5.2 artifact does not build MO2 from source
 
-MO2 2.5.2 predates the standalone CMake/vcpkg build. Its `cmake_common`
-(`2_5_x`) `mo2.cmake` requires `BOOST_ROOT`, `FMT_ROOT`, and `PYTHON_ROOT` and
-resolves dependencies against a full `modorganizer_super` umbrella layout (Boost,
-fmt, googletest each built the umbrella way). That environment is produced by
-MO2's classic [`mob`](https://github.com/ModOrganizer2/mob) tool, not by a few CI
-steps — and the modern `build-with-mob-action` doesn't fit it either (`2_5_x`
-ships no `CMakePresets`, and `mob.ini` pins Qt 6.11). Producing a 2.5.2 artifact
-would require a separate, heavyweight mob-based workflow.
+MO2 2.5.2 predates the standalone CMake/vcpkg build. Its `cmake_common` (`2_5_x`) `mo2.cmake` requires
+`BOOST_ROOT`, `FMT_ROOT`, and `PYTHON_ROOT` and a `modorganizer_super` umbrella layout made by
+[`mob`](https://github.com/ModOrganizer2/mob). The plugins need only the headers and import libraries, so the
+workflow makes those from the release instead.
