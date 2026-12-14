@@ -23,6 +23,7 @@
 #include <QInputDialog>
 #include <QLabel>
 #include <QMainWindow>
+#include <QMouseEvent>
 #include <QLineEdit>
 #include <QMenu>
 #include <QMessageBox>
@@ -46,6 +47,64 @@ constexpr int DismissedRole = Qt::UserRole + 1;
 constexpr int OpenRole      = Qt::UserRole + 2;
 constexpr int KeyRole       = Qt::UserRole + 3; // Stays the same across refreshes, unlike the handle.
 constexpr int NoteRole      = Qt::UserRole + 4;
+
+// Lets a long path or plugin name wrap after each folder separator, so that no text is wider than the window.
+QString breakable(QString text)
+{
+  static const QString zeroWidthSpace(QChar(0x200B));
+  text.replace('\\', QStringLiteral("\\") + zeroWidthSpace);
+  text.replace('/', QStringLiteral("/") + zeroWidthSpace);
+  return text;
+}
+
+// A label that wraps its text at the width of the window instead of making the window wider.
+QLabel* wrappedLabel(const QString& text, QWidget* parent)
+{
+  auto* label = new QLabel(breakable(text), parent);
+  label->setTextFormat(Qt::PlainText);
+  label->setWordWrap(true);
+  label->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+  return label;
+}
+
+// A click on the label of a check box toggles it, as a click on the text of a QCheckBox does.
+class ToggleOnClick final : public QObject {
+public:
+  ToggleOnClick(QCheckBox* box, QObject* parent)
+      : QObject(parent)
+      , mBox(box)
+  {
+  }
+
+protected:
+  bool eventFilter(QObject* watched, QEvent* event) override
+  {
+    if (event->type() == QEvent::MouseButtonRelease
+        && static_cast<QMouseEvent*>(event)->button() == Qt::LeftButton && mBox->isEnabled()) {
+      mBox->toggle();
+      return true;
+    }
+    return QObject::eventFilter(watched, event);
+  }
+
+private:
+  QCheckBox* mBox;
+};
+
+// A check box whose text wraps: QCheckBox itself never wraps its text.
+QWidget* wrappedCheckBox(const QString& text, QCheckBox*& box, QWidget* parent)
+{
+  auto* row    = new QWidget(parent);
+  auto* layout = new QHBoxLayout(row);
+  layout->setContentsMargins(0, 0, 0, 0);
+  layout->setSpacing(4);
+  box = new QCheckBox(row);
+  layout->addWidget(box, 0, Qt::AlignTop);
+  auto* label = wrappedLabel(text, row);
+  label->installEventFilter(new ToggleOnClick(box, label));
+  layout->addWidget(label, 1);
+  return row;
+}
 
 QString optionKey(const PatchModRow& mod, const PatchOptionRow& row)
 {
@@ -612,6 +671,8 @@ void FomodPlusPatchFinder::setupPatchList() const
   scrollArea->setObjectName("suggestedScroll");
   scrollArea->setWidgetResizable(true);
   scrollArea->setFrameShape(QFrame::NoFrame);
+  // The text of the list wraps, so the list is never wider than the window and its buttons stay visible.
+  scrollArea->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
 
   auto* scrollContent = new QWidget();
   scrollContent->setObjectName("suggestedContent");
@@ -813,7 +874,7 @@ QHBoxLayout* FomodPlusPatchFinder::addHeader(
   line->setStyleSheet(QStringLiteral("background-color: palette(highlight); border: none;"));
   headerLayout->addWidget(line);
 
-  auto* hintLabel = new QLabel(hint, header);
+  auto* hintLabel = wrappedLabel(hint, header);
   hintLabel->setWordWrap(true);
   hintLabel->setStyleSheet(QStringLiteral("color: gray;"));
   headerLayout->addWidget(hintLabel);
@@ -914,12 +975,11 @@ int FomodPlusPatchFinder::populateInstallIssues(QWidget* container, QLayout* lay
     frameLayout->setContentsMargins(8, 6, 8, 6);
 
     auto* headerRow = new QHBoxLayout();
-    auto* nameLabel = new QLabel(QString::fromStdString(issue->modName), frame);
+    auto* nameLabel = wrappedLabel(QString::fromStdString(issue->modName), frame);
     auto font       = nameLabel->font();
     font.setBold(true);
     nameLabel->setFont(font);
-    headerRow->addWidget(nameLabel);
-    headerRow->addStretch();
+    headerRow->addWidget(nameLabel, 1);
     auto* ignoreButton = new QPushButton(tr("Ignore"), frame);
     ignoreButton->setToolTip(tr("Hide this entry. It comes back when the files of the mod change."));
     const auto key = QString::fromStdString(issue->key);
@@ -947,7 +1007,7 @@ int FomodPlusPatchFinder::populateInstallIssues(QWidget* container, QLayout* lay
                 "it. Install %1 again, with its own mod name.")
                  .arg(gone, current);
     }
-    auto* textLabel = new QLabel(text, frame);
+    auto* textLabel = wrappedLabel(text, frame);
     textLabel->setWordWrap(true);
     frameLayout->addWidget(textLabel);
     layout->addWidget(frame);
@@ -994,13 +1054,11 @@ void FomodPlusPatchFinder::populateSuggested(QWidget* container, const QString& 
 
       // Header row: mod name + reinstall button
       auto* headerRow    = new QHBoxLayout();
-      auto* modNameLabel = new QLabel(QString::fromStdString(mod.displayName), groupFrame);
+      auto* modNameLabel = wrappedLabel(QString::fromStdString(mod.displayName), groupFrame);
       auto font          = modNameLabel->font();
       font.setBold(true);
       modNameLabel->setFont(font);
-      headerRow->addWidget(modNameLabel);
-
-      headerRow->addStretch();
+      headerRow->addWidget(modNameLabel, 1);
 
       auto* reinstallButton = new QPushButton(tr("Reinstall Mod"), groupFrame);
       reinstallButton->setFixedHeight(24);
@@ -1031,8 +1089,9 @@ void FomodPlusPatchFinder::populateSuggested(QWidget* container, const QString& 
         if (sectionOf(row) != section.kind)
           nameText += "  [" + sectionTitle(sectionOf(row)) + "]";
         // Check the option to dismiss it with the buttons under the top bar.
-        auto* nameBox   = new QCheckBox(nameText, optionWidget);
-        const auto key  = optionKey(mod, row);
+        QCheckBox* nameBox = nullptr;
+        auto* nameRow      = wrappedCheckBox(nameText, nameBox, optionWidget);
+        const auto key     = optionKey(mod, row);
         nameBox->setChecked(mCheckedOptions.contains(key));
         connect(nameBox, &QCheckBox::toggled, mDialog, [this, key](const bool checked) {
           if (checked)
@@ -1041,7 +1100,7 @@ void FomodPlusPatchFinder::populateSuggested(QWidget* container, const QString& 
             mCheckedOptions.remove(key);
           updateDismissBar();
         });
-        optionLayout->addWidget(nameBox);
+        optionLayout->addWidget(nameRow);
 
         // Each plugin file of the option, with its masters, in smaller, dimmer text
         for (const auto& plugin : option->plugins) {
@@ -1052,7 +1111,7 @@ void FomodPlusPatchFinder::populateSuggested(QWidget* container, const QString& 
               masters << QString::fromStdString(master);
             text += "\n" + tr("Masters: %1").arg(masters.join(", "));
           }
-          auto* pluginLabel = new QLabel(text, optionWidget);
+          auto* pluginLabel = wrappedLabel(text, optionWidget);
           auto pluginFont   = pluginLabel->font();
           pluginFont.setPointSizeF(pluginFont.pointSizeF() * 0.85);
           pluginLabel->setFont(pluginFont);
@@ -1061,7 +1120,7 @@ void FomodPlusPatchFinder::populateSuggested(QWidget* container, const QString& 
         }
 
         // Why the option is listed
-        auto* reasonLabel = new QLabel(reasonText(row), optionWidget);
+        auto* reasonLabel = wrappedLabel(reasonText(row), optionWidget);
         auto reasonFont   = reasonLabel->font();
         reasonFont.setPointSizeF(reasonFont.pointSizeF() * 0.85);
         reasonLabel->setFont(reasonFont);
@@ -1408,7 +1467,7 @@ void FomodPlusPatchFinder::showFindForModDialog() const
   dialog.setWindowTitle(tr("Options for %1").arg(chosenName));
   dialog.resize(700, 450);
   auto* layout = new QVBoxLayout(&dialog);
-  layout->addWidget(new QLabel(tr("Plugins of this mod: %1").arg(plugins.join(", ")), &dialog));
+  layout->addWidget(wrappedLabel(tr("Plugins of this mod: %1").arg(plugins.join(", ")), &dialog));
   auto* tree = new QTreeWidget(&dialog);
   tree->setHeaderLabels({ tr("Name"), tr("Status"), tr("Plugin File") });
   tree->setAlternatingRowColors(true);
